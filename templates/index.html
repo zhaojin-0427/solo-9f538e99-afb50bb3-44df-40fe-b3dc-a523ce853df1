@@ -1,0 +1,144 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>双机遮罩 · 操作台</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body class="ops">
+<header class="topbar">
+  <div class="brand">
+    <span class="dot"></span>
+    <h1>双机遮罩操作台</h1>
+    <span class="tag">两机亮度互补 · 按幕面像素签发</span>
+  </div>
+  <nav>
+    <a class="active" href="{{ url_for('index') }}">配置 / 签发</a>
+    <a href="{{ url_for('pickup') }}">放映员领取</a>
+  </nav>
+</header>
+
+<main class="layout">
+  <form id="config-form" class="panel form-panel" autocomplete="off" novalidate>
+    <section class="block">
+      <h2>幕面</h2>
+      <p class="hint">单位：整像素。所有矩形坐标以幕面左上角为原点。</p>
+      <div class="grid two">
+        <label>宽 (px)<input type="number" name="screen_w" min="1" max="8192" step="1" value="{{ default_form.screen_w }}" required></label>
+        <label>高 (px)<input type="number" name="screen_h" min="1" max="8192" step="1" value="{{ default_form.screen_h }}" required></label>
+      </div>
+    </section>
+
+    <section class="block">
+      <h2><span class="swatch swatch-left"></span>左机覆盖区</h2>
+      <div class="grid four">
+        <label>X<input type="number" name="left_x" min="0" step="1" value="{{ default_form.left_x }}" required></label>
+        <label>Y<input type="number" name="left_y" min="0" step="1" value="{{ default_form.left_y }}" required></label>
+        <label>宽<input type="number" name="left_w" min="1" step="1" value="{{ default_form.left_w }}" required></label>
+        <label>高<input type="number" name="left_h" min="1" step="1" value="{{ default_form.left_h }}" required></label>
+      </div>
+      <label class="check"><input type="checkbox" name="left_mask_enabled" data-mask="left"> 左机机内遮挡矩形</label>
+      <div class="grid four mask-fields" data-mask-fields="left">
+        <label>机内 X<input type="number" name="left_mask_x" min="0" step="1" value="{{ default_form.left_mask_x }}"></label>
+        <label>机内 Y<input type="number" name="left_mask_y" min="0" step="1" value="{{ default_form.left_mask_y }}"></label>
+        <label>宽<input type="number" name="left_mask_w" min="1" step="1" value="{{ default_form.left_mask_w }}"></label>
+        <label>高<input type="number" name="left_mask_h" min="1" step="1" value="{{ default_form.left_mask_h }}"></label>
+      </div>
+      <p class="hint">机内坐标原点是本机覆盖区左上角；移动本机覆盖区时遮挡随之移动。</p>
+    </section>
+
+    <section class="block">
+      <h2><span class="swatch swatch-right"></span>右机覆盖区</h2>
+      <div class="grid four">
+        <label>X<input type="number" name="right_x" min="0" step="1" value="{{ default_form.right_x }}" required></label>
+        <label>Y<input type="number" name="right_y" min="0" step="1" value="{{ default_form.right_y }}" required></label>
+        <label>宽<input type="number" name="right_w" min="1" step="1" value="{{ default_form.right_w }}" required></label>
+        <label>高<input type="number" name="right_h" min="1" step="1" value="{{ default_form.right_h }}" required></label>
+      </div>
+      <label class="check"><input type="checkbox" name="right_mask_enabled" data-mask="right"> 右机机内遮挡矩形</label>
+      <div class="grid four mask-fields" data-mask-fields="right">
+        <label>机内 X<input type="number" name="right_mask_x" min="0" step="1" value="{{ default_form.right_mask_x }}"></label>
+        <label>机内 Y<input type="number" name="right_mask_y" min="0" step="1" value="{{ default_form.right_mask_y }}"></label>
+        <label>宽<input type="number" name="right_mask_w" min="1" step="1" value="{{ default_form.right_mask_w }}"></label>
+        <label>高<input type="number" name="right_mask_h" min="1" step="1" value="{{ default_form.right_mask_h }}"></label>
+      </div>
+    </section>
+
+    <section class="block">
+      <h2>备注</h2>
+      <label>标题（可选，仅用于登记）<input type="text" name="title" maxlength="120" value="{{ default_form.title }}"></label>
+    </section>
+
+    <div class="actions">
+      <button type="button" id="btn-preview" class="btn primary">预览</button>
+      <button type="button" id="btn-save-draft" class="btn">存草稿</button>
+      <button type="button" id="btn-issue" class="btn danger" disabled>签发</button>
+      <span id="form-status" class="status" role="status"></span>
+    </div>
+  </form>
+
+  <section class="panel preview-panel">
+    <div class="preview-head">
+      <h2>幕面预览</h2>
+      <div class="legend">
+        <span><i class="lg unlit"></i>两机都不亮</span>
+        <span><i class="lg left"></i>仅左机</span>
+        <span><i class="lg right"></i>仅右机</span>
+        <span><i class="lg ramp"></i>重叠渐变</span>
+      </div>
+    </div>
+    <div id="preview-wrap" class="preview-wrap">
+      <img id="preview-img" alt="幕面覆盖预览" hidden>
+      <div id="preview-empty" class="preview-empty">
+        填写参数后点击「预览」。红色区域表示两台投影都照不到。
+      </div>
+    </div>
+    <div class="preview-meta">
+      <span id="preview-dims">—</span>
+      <span id="preview-unlit">未覆盖 0 px</span>
+    </div>
+
+    <div class="probe">
+      <h3>像素查询</h3>
+      <label>X<input type="number" id="probe-x" min="0" step="1" value="0"></label>
+      <label>Y<input type="number" id="probe-y" min="0" step="1" value="0"></label>
+      <button type="button" id="btn-probe" class="btn small">查询灰度</button>
+      <output id="probe-out" class="probe-out">点预览图取点，或直接填坐标。</output>
+    </div>
+
+    <div id="issue-result" class="issue-result" hidden>
+      <h3>已签发</h3>
+      <p>单号 <strong id="issue-order"></strong>（修订 <span id="issue-rev"></span>）</p>
+      <p class="hint">放映员凭单号在「放映员领取」页各自领取一张原尺寸 PNG。</p>
+      <a id="issue-link" class="btn primary" href="#">打开领取页</a>
+    </div>
+  </section>
+
+  <aside class="panel recent-panel">
+    <h2>最近签发</h2>
+    {% if recent %}
+    <ul class="recent-list">
+      {% for job in recent %}
+      <li>
+        <a href="{{ url_for('job_detail', order_no=job.order_no) }}">{{ job.order_no }}</a>
+        <div class="meta">rev {{ job.revision }} · {{ job.screen.w }}×{{ job.screen.h }}</div>
+        <div class="chips">
+          {% for side in ['left', 'right'] %}
+            {% if job.claims.get(side) %}<span class="chip done">{{ side == 'left' and '左' or '右' }}已领</span>
+            {% else %}<span class="chip">{{ side == 'left' and '左' or '右' }}待领</span>{% endif %}
+          {% endfor %}
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="hint">还没有签发记录。</p>
+    {% endif %}
+  </aside>
+</main>
+
+<script>window.__DRAFT__ = {{ (draft or {})|tojson }};</script>
+<script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>放映员领取 · 双机遮罩</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body class="ops">
+<header class="topbar">
+  <div class="brand">
+    <span class="dot"></span>
+    <h1>放映员领取</h1>
+    <span class="tag">凭单号各领一张原尺寸灰度 PNG</span>
+  </div>
+  <nav>
+    <a href="{{ url_for('index') }}">配置 / 签发</a>
+    <a class="active" href="{{ url_for('pickup') }}">放映员领取</a>
+  </nav>
+</header>
+
+<main class="layout pickup-layout">
+  <form id="claim-form" class="panel">
+    <h2>领取</h2>
+    <label>单号<input type="text" name="order_no" id="claim-order" placeholder="PRJ-XXXX-XXXX" value="{{ preset_order }}" required maxlength="32" autocapitalize="characters"></label>
+    <fieldset class="side-pick">
+      <legend>领取哪一机</legend>
+      <label class="radio"><input type="radio" name="side" value="left" checked> 左机</label>
+      <label class="radio"><input type="radio" name="side" value="right"> 右机</label>
+    </fieldset>
+    <label>领取人<input type="text" name="name" id="claim-name" maxlength="60" required placeholder="姓名 / 工号"></label>
+    <button type="submit" class="btn primary">领取</button>
+    <p class="hint">同一单号每机只发一次，先到先得；凭领取链接可重复下载，重启后仍然有效。</p>
+    <div id="claim-status" class="status" role="status"></div>
+  </form>
+
+  <section class="panel">
+    <h2>已领取</h2>
+    <div id="claim-result" class="claim-result" hidden>
+      <p><strong id="cr-side"></strong> · <span id="cr-name"></span></p>
+      <p class="hint">单号 <span id="cr-order"></span>，图像 <span id="cr-size"></span></p>
+      <div class="link-row">
+        <a id="cr-download" class="btn primary" href="#">下载原尺寸 PNG</a>
+        <a id="cr-view" class="btn" target="_blank" rel="noopener" href="#">查看</a>
+      </div>
+      <label class="token-row">领取链接（请收藏，可重复下载）
+        <input type="text" id="cr-token" readonly>
+      </label>
+      <img id="cr-thumb" class="thumb" alt="领取图像预览">
+    </div>
+    <p id="claim-hint" class="hint">左侧填写单号并领取后，这里显示下载链接。</p>
+  </section>
+
+  <aside class="panel recent-panel">
+    <h2>待领单号</h2>
+    {% if jobs %}
+    <ul class="recent-list">
+      {% for job in jobs %}
+      <li>
+        <button type="button" class="linklike pick-order" data-order="{{ job.order_no }}">{{ job.order_no }}</button>
+        <div class="meta">rev {{ job.revision }} · {{ job.screen.w }}×{{ job.screen.h }}</div>
+        <div class="chips">
+          {% for side in sides %}
+            {% if job.claims.get(side) %}<span class="chip done">{{ side_labels[side] }}已领</span>
+            {% else %}<span class="chip">{{ side_labels[side] }}待领</span>{% endif %}
+          {% endfor %}
+        </div>
+      </li>
+      {% endfor %}
+    </ul>
+    {% else %}
+    <p class="hint">还没有签发的单号。</p>
+    {% endif %}
+  </aside>
+</main>
+
+<script>window.__PRESET_ORDER__ = {{ preset_order|tojson }};</script>
+<script src="{{ url_for('static', filename='pickup.js') }}"></script>
+</body>
+</html>

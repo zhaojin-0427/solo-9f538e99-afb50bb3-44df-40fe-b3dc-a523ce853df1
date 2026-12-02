@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>单号 {{ job.order_no }} · 双机遮罩</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body class="ops">
+<header class="topbar">
+  <div class="brand">
+    <span class="dot"></span>
+    <h1>单号 {{ job.order_no }}</h1>
+    <span class="tag">{{ job.title or '未填写标题' }} · 修订 {{ job.revision }}</span>
+  </div>
+  <nav>
+    <a href="{{ url_for('index') }}">配置 / 签发</a>
+    <a href="{{ url_for('pickup', order=job.order_no) }}">放映员领取</a>
+  </nav>
+</header>
+
+<main class="layout detail-layout">
+  <section class="panel">
+    <h2>签发快照</h2>
+    <img class="preview-shot" src="{{ url_for('job_preview_png', order_no=job.order_no) }}?rev={{ job.revision }}" alt="签发时预览">
+    <dl class="facts">
+      <dt>幕面</dt><dd>{{ job.config.screen_w }} × {{ job.config.screen_h }}</dd>
+      <dt>左机图像</dt><dd>{{ job.left_w }} × {{ job.left_h }}</dd>
+      <dt>右机图像</dt><dd>{{ job.right_w }} × {{ job.right_h }}</dd>
+      <dt>签发时间</dt><dd>{{ job.created_at }}</dd>
+    </dl>
+  </section>
+
+  <section class="panel">
+    <h2>领取状态</h2>
+    <table class="claims">
+      <thead><tr><th>机位</th><th>状态</th><th>领取人</th><th>时间</th><th>下载次数</th></tr></thead>
+      <tbody>
+      {% for side in sides %}
+        <tr>
+          <td>{{ side_labels[side] }}</td>
+          {% if claims.get(side) %}
+            <td><span class="chip done">已领取</span></td>
+            <td>{{ claims[side].claimed_by }}</td>
+            <td>{{ claims[side].claimed_at }}</td>
+            <td>{{ claims[side].downloads }}</td>
+          {% else %}
+            <td><span class="chip">待领取</span></td>
+            <td>—</td><td>—</td><td>0</td>
+          {% endif %}
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+
+    <h3>签发内容（不可变）</h3>
+    <dl class="facts">
+      <dt>左机覆盖</dt><dd>{{ job.config.left_x }}, {{ job.config.left_y }} · {{ job.config.left_w }} × {{ job.config.left_h }}</dd>
+      <dt>右机覆盖</dt><dd>{{ job.config.right_x }}, {{ job.config.right_y }} · {{ job.config.right_w }} × {{ job.config.right_h }}</dd>
+      <dt>左机遮挡</dt><dd>{% if job.config.left_mask_enabled %}{{ job.config.left_mask_x }}, {{ job.config.left_mask_y }} · {{ job.config.left_mask_w }} × {{ job.config.left_mask_h }}{% else %}无{% endif %}</dd>
+      <dt>右机遮挡</dt><dd>{% if job.config.right_mask_enabled %}{{ job.config.right_mask_x }}, {{ job.config.right_mask_y }} · {{ job.config.right_mask_w }} × {{ job.config.right_mask_h }}{% else %}无{% endif %}</dd>
+      <dt>左图 SHA-256</dt><dd class="mono">{{ job.left_sha256[:16] }}…</dd>
+      <dt>右图 SHA-256</dt><dd class="mono">{{ job.right_sha256[:16] }}…</dd>
+    </dl>
+    <p class="hint">改稿或重启后，已签发单号的图像字节保持不变，下载的是签发时保存的 PNG。</p>
+  </section>
+
+  <aside class="panel">
+    <h2>事件</h2>
+    <ul class="timeline">
+      {% for ev in events %}
+      <li><time>{{ ev.at }}</time><span>{{ ev.kind }}</span><em>{{ ev.detail }}</em></li>
+      {% endfor %}
+    </ul>
+  </aside>
+</main>
+</body>
+</html>

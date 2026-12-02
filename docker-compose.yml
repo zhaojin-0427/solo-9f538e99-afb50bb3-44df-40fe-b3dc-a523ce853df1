@@ -1,0 +1,16 @@
+services:
+  masking:
+    build: .
+    image: dual-projector-masking:latest
+    container_name: dual-projector-masking
+    ports:
+      - "${MASKING_PORT:-8000}:8000"
+    environment:
+      DATA_DIR: /data
+      DB_PATH: /data/masking.sqlite3
+    volumes:
+      - masking-data:/data
+    restart: unless-stopped
+
+volumes:
+  masking-data:
