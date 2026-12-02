@@ -101,15 +101,14 @@ def create_app(db_path: str | None = None) -> Flask:
 
     @app.get("/jobs/<order_no>")
     def job_detail(order_no: str):
-        job = store.get_job(order_no)
-        if job is None:
+        state = store.job_state(order_no)
+        if state is None:
             abort(404)
-        claims = store.claims_for_job(job["id"])
         return render_template(
             "job.html",
-            job=job,
-            claims=claims,
-            events=store.events(job["id"]),
+            job=state["job"],
+            claims=state["claims"],
+            events=state["events"],
             side_labels=SIDE_LABELS,
             sides=SIDES,
         )
@@ -223,12 +222,14 @@ def create_app(db_path: str | None = None) -> Flask:
 
     @app.get("/api/jobs/<order_no>")
     def get_job_api(order_no: str):
-        job = store.get_job(order_no)
-        if job is None:
+        state = store.job_state(order_no)
+        if state is None:
             return error_response("单号不存在", 404)
-        summary = store.job_summary(job, include_assets=True)
+        summary = store.job_summary(
+            state["job"], include_assets=True, claims=state["claims"]
+        )
         summary["ok"] = True
-        summary["events"] = store.events(job["id"])
+        summary["events"] = state["events"]
         return jsonify(summary)
 
     @app.get("/api/jobs/<order_no>/preview.png")
@@ -251,6 +252,8 @@ def create_app(db_path: str | None = None) -> Flask:
             return error_response("请选择领取左机或右机", 400)
         if not re.match(ORDER_RE, order_no):
             return error_response("单号格式不正确", 400)
+        if not name:
+            return error_response("请填写领取人姓名", 400)
         try:
             result = store.claim(order_no, side, name)
         except OrderNotFound:
@@ -259,26 +262,28 @@ def create_app(db_path: str | None = None) -> Flask:
             return error_response(
                 f"{SIDE_LABELS[exc.side]}已由 {exc.claimed_by} 于 {exc.claimed_at} 领取",
                 409,
+                side=exc.side,
+                side_label=SIDE_LABELS[exc.side],
                 claimed_by=exc.claimed_by,
                 claimed_at=exc.claimed_at,
             )
         except StoreError as exc:
             return error_response(str(exc), 400)
-        job = store.get_job(order_no)
+        actual_side = result["side"]
         token = result["token"]
         return jsonify(
             {
                 "ok": True,
                 "order_no": order_no,
-                "side": side,
-                "side_label": SIDE_LABELS[side],
+                "side": actual_side,
+                "side_label": SIDE_LABELS[actual_side],
                 "claimed_by": result["claimed_by"],
                 "claimed_at": result["claimed_at"],
                 "reused": result["reused"],
                 "download_url": url_for(
-                    "download", order_no=order_no, side=side, token=token
+                    "download", order_no=order_no, side=actual_side, token=token
                 ),
-                "size": {"w": job[f"{side}_w"], "h": job[f"{side}_h"]},
+                "size": result["size"],
             }
         )
 
@@ -295,6 +300,8 @@ def create_app(db_path: str | None = None) -> Flask:
             abort(403)
         job = found["job"]
         png = job[f"{side}_png"]
+        # Only count a download that actually served the bytes: the token is
+        # re-checked inside the same write transaction as the counter bump.
         store.record_download(job["id"], side, token)
         response = Response(png, mimetype="image/png")
         filename = (

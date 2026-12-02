@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import sys
 
 import pytest
@@ -244,3 +245,80 @@ def test_images_have_no_unlit_overlap_holes(client):
     # Left mask is at image (20..99, 10..59).
     assert px[30, 20] == 0
     assert px[10, 5] == 255
+
+
+def test_conflict_response_names_actual_claimant(client):
+    order_no = issue(client, form()).get_json()["order_no"]
+    first = client.post(
+        "/pickup/claim", data={"order_no": order_no, "side": "left", "name": "张三"}
+    ).get_json()
+    conflict = client.post(
+        "/pickup/claim", data={"order_no": order_no, "side": "left", "name": "王五"}
+    )
+    assert conflict.status_code == 409
+    body = conflict.get_json()
+    assert body["claimed_by"] == "张三"
+    assert body["side"] == "left"
+    assert body["side_label"] == "左机"
+    # A same-name retry still gets the original link back.
+    retry = client.post(
+        "/pickup/claim", data={"order_no": order_no, "side": "left", "name": "张三"}
+    ).get_json()
+    assert retry["reused"] is True
+    assert retry["download_url"] == first["download_url"]
+
+
+def test_detail_page_matches_api_snapshot(client):
+    order_no = issue(client, form()).get_json()["order_no"]
+    claim = client.post(
+        "/pickup/claim", data={"order_no": order_no, "side": "left", "name": "张三"}
+    ).get_json()
+    client.get(claim["download_url"])
+    page = client.get(f"/jobs/{order_no}").get_data(as_text=True)
+    api = client.get(f"/api/jobs/{order_no}").get_json()
+    # The table, the download count and the timeline are rendered from one
+    # snapshot, so the page agrees with the API read.
+    assert "张三" in page
+    assert api["claims"]["left"]["downloads"] == 1
+    assert [e["kind"] for e in api["events"]].count("download_left") == 1
+    assert page.count("download_left") == 1
+
+
+def test_detail_snapshot_consistent_under_concurrent_download(client):
+    """While downloads commit, every detail load must agree with itself."""
+    from urllib.parse import parse_qs, urlparse
+
+    order_no = issue(client, form()).get_json()["order_no"]
+    claim = client.post(
+        "/pickup/claim", data={"order_no": order_no, "side": "left", "name": "张三"}
+    ).get_json()
+    store = client.application.extensions["store"]
+    job = store.get_job(order_no)
+    token = parse_qs(urlparse(claim["download_url"]).query)["token"][0]
+
+    import threading
+
+    stop = threading.Event()
+
+    def downloads():
+        while not stop.is_set():
+            store.record_download(job["id"], "left", token)
+
+    thread = threading.Thread(target=downloads)
+    thread.start()
+    try:
+        for _ in range(60):
+            body = client.get(f"/api/jobs/{order_no}").get_json()
+            counted = body["claims"]["left"]["downloads"]
+            events = [e["kind"] for e in body["events"]].count("download_left")
+            assert counted == events
+            # Within one rendered page, the downloads cell and the timeline
+            # must also agree (separate requests may straddle a commit).
+            page = client.get(f"/jobs/{order_no}").get_data(as_text=True)
+            cell = int(re.search(
+                r"<td>(\d+)</td>\s*</tr>", page
+            ).group(1))
+            assert cell == page.count("download_left")
+    finally:
+        stop.set()
+        thread.join()

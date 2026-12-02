@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 
 import pytest
 
@@ -156,3 +157,118 @@ def test_recent_jobs_newest_first(store):
     rows = store.recent_jobs(limit=10)
     assert rows[0]["order_no"] == b["order_no"]
     assert rows[1]["order_no"] == a["order_no"]
+
+
+def test_same_name_retry_does_not_add_claim_or_event(store):
+    job = issue(store)
+    first = store.claim(job["order_no"], "left", "张三")
+    again = store.claim(job["order_no"], "left", "  张三  ")
+    assert again["token"] == first["token"]
+    assert again["reused"] is True
+    events = [e["kind"] for e in store.events(job["id"])]
+    assert events.count("claim_left") == 1
+
+
+def test_different_name_conflict_reports_actual_claimant(store):
+    job = issue(store)
+    store.claim(job["order_no"], "left", "张三")
+    with pytest.raises(AlreadyClaimed) as info:
+        store.claim(job["order_no"], "left", "王五")
+    assert info.value.claimed_by == "张三"
+    assert info.value.side == "left"
+
+
+def test_record_download_ignores_stale_token(store):
+    job = issue(store)
+    claim = store.claim(job["order_no"], "left", "张三")
+    assert store.record_download(job["id"], "left", claim["token"]) is True
+    assert store.record_download(job["id"], "left", "not-the-token") is False
+    claims = store.claims_for_job(job["id"])
+    assert claims["left"]["downloads"] == 1
+    kinds = [e["kind"] for e in store.events(job["id"])]
+    assert kinds.count("download_left") == 1
+
+
+def test_job_state_is_one_snapshot(store):
+    job = issue(store)
+    claim = store.claim(job["order_no"], "left", "张三")
+    store.record_download(job["id"], "left", claim["token"])
+    state = store.job_state(job["order_no"])
+    assert state["job"]["order_no"] == job["order_no"]
+    assert state["claims"]["left"]["downloads"] == 1
+    kinds = [e["kind"] for e in state["events"]]
+    assert kinds.count("claim_left") == 1
+    assert kinds.count("download_left") == 1
+
+
+def _race(workers, order_no, side, names):
+    """Fire every claim at the same instant from independent Stores."""
+    barrier = threading.Barrier(len(names))
+    results = []
+
+    def run(store, name):
+        barrier.wait()
+        try:
+            results.append((name, "ok", store.claim(order_no, side, name)))
+        except AlreadyClaimed as exc:
+            results.append((name, "claimed", exc))
+        except Exception as exc:  # pragma: no cover - surfaced as failure
+            results.append((name, "error", exc))
+
+    threads = [
+        threading.Thread(target=run, args=(workers[i % len(workers)], name))
+        for i, name in enumerate(names)
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return results
+
+
+def test_concurrent_same_name_shares_one_link(tmp_path):
+    path = str(tmp_path / "same.sqlite3")
+    first = Store(path)
+    job = issue(first)
+    second = Store(path)  # a separate worker/process on the same DB file
+    results = _race([first, second], job["order_no"], "left", ["张三"] * 6)
+    tokens = {r[2]["token"] for r in results if r[1] == "ok"}
+    assert len(tokens) == 1
+    claims = first.claims_for_job(job["id"])
+    assert claims["left"]["claimed_by"] == "张三"
+    kinds = [e["kind"] for e in first.events(job["id"])]
+    assert kinds.count("claim_left") == 1
+
+
+def test_concurrent_different_names_one_winner(tmp_path):
+    path = str(tmp_path / "diff.sqlite3")
+    first = Store(path)
+    job = issue(first)
+    second = Store(path)
+    names = ["甲", "乙", "丙", "丁", "戊", "己"]
+    results = _race([first, second], job["order_no"], "right", names)
+    winners = [r for r in results if r[1] == "ok"]
+    losers = [r for r in results if r[1] == "claimed"]
+    assert len(winners) == 1 and len(losers) == len(names) - 1
+    winner = winners[0][2]["claimed_by"]
+    assert winner == winners[0][0]
+    # every loser is told who actually holds it
+    for loser in losers:
+        assert loser[2].claimed_by == winner
+    claims = first.claims_for_job(job["id"])
+    assert claims["right"]["claimed_by"] == winner
+    assert [e["kind"] for e in first.events(job["id"])].count("claim_right") == 1
+
+
+def test_concurrent_sides_stay_independent(tmp_path):
+    path = str(tmp_path / "sides.sqlite3")
+    first = Store(path)
+    job = issue(first)
+    second = Store(path)
+    results = _race(
+        [first, second], job["order_no"], "left", ["张三"]
+    ) + _race([first, second], job["order_no"], "right", ["李四"])
+    left = [r for r in results if r[1] == "ok" and r[2]["side"] == "left"]
+    right = [r for r in results if r[1] == "ok" and r[2]["side"] == "right"]
+    assert len(left) == len(right) == 1
+    assert left[0][2]["token"] != right[0][2]["token"]

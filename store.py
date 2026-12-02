@@ -63,6 +63,11 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _name_key(name: str) -> str:
+    """Case/whitespace-insensitive identity used to recognise a retry."""
+    return " ".join((name or "").split()).casefold()
+
+
 class Store:
     def __init__(self, db_path: str):
         self.db_path = db_path
@@ -72,23 +77,55 @@ class Store:
         self._init_schema()
 
     # ------------------------------------------------------------------ sql
+    # Connections run in autocommit mode; multi-statement units open their
+    # own explicit transaction so that the check-and-write is atomic across
+    # threads *and* across gunicorn workers (each worker has its own Store).
     @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path, timeout=30)
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.db_path, timeout=30, isolation_level=None)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA foreign_keys = ON")
             conn.execute("PRAGMA busy_timeout = 30000")
             yield conn
-            conn.commit()
-        except Exception:
-            conn.rollback()
-            raise
         finally:
             conn.close()
 
+    @contextmanager
+    def _read(self) -> Iterator[sqlite3.Connection]:
+        """One committed snapshot shared by every SELECT in the block."""
+        with self._connection() as conn:
+            conn.execute("BEGIN")
+            try:
+                yield conn
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            else:
+                conn.execute("COMMIT")
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        """A serialised read-modify-write transaction.
+
+        ``BEGIN IMMEDIATE`` takes the database write lock up front, so two
+        processes can never both observe "no claim yet" and race the insert:
+        the second waits for the first to commit and then sees its row.
+        """
+        with self._lock, self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            else:
+                conn.execute("COMMIT")
+
     def _init_schema(self) -> None:
-        with self._lock, self._connect() as conn:
+        with self._lock, self._connection() as conn:
             conn.execute("PRAGMA journal_mode = WAL")
             conn.executescript(
                 """
@@ -163,7 +200,7 @@ class Store:
         }
 
     def get_job(self, order_no: str) -> dict | None:
-        with self._connect() as conn:
+        with self._read() as conn:
             row = conn.execute(
                 "SELECT * FROM jobs WHERE order_no = ?", (order_no,)
             ).fetchone()
@@ -173,7 +210,7 @@ class Store:
         """Issued jobs that still have this side unclaimed, newest first."""
         if side not in SIDES:
             raise ValueError(f"unknown side {side!r}")
-        with self._connect() as conn:
+        with self._read() as conn:
             rows = conn.execute(
                 """
                 SELECT j.* FROM jobs j
@@ -186,10 +223,14 @@ class Store:
         return [self._row_to_job(r) for r in rows]
 
     def claims_for_job(self, job_id: int) -> dict[str, dict]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM claims WHERE job_id = ?", (job_id,)
-            ).fetchall()
+        with self._read() as conn:
+            return self._claims_for_job(conn, job_id)
+
+    @staticmethod
+    def _claims_for_job(conn: sqlite3.Connection, job_id: int) -> dict[str, dict]:
+        rows = conn.execute(
+            "SELECT * FROM claims WHERE job_id = ?", (job_id,)
+        ).fetchall()
         return {
             r["side"]: {
                 "claimed_by": r["claimed_by"],
@@ -200,8 +241,37 @@ class Store:
             for r in rows
         }
 
+    @staticmethod
+    def _events_for_job(conn: sqlite3.Connection, job_id: int) -> list[dict]:
+        rows = conn.execute(
+            "SELECT kind, detail, at FROM events WHERE job_id = ? ORDER BY id",
+            (job_id,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+    def job_state(self, order_no: str) -> dict | None:
+        """Job, per-side claims (incl. download counts) and events from a
+        single committed snapshot.
+
+        The detail page renders all three from this one read, so a claim or
+        download committed mid-page-load can never leave the table saying one
+        thing and the timeline another.
+        """
+        with self._read() as conn:
+            row = conn.execute(
+                "SELECT * FROM jobs WHERE order_no = ?", (order_no,)
+            ).fetchone()
+            if row is None:
+                return None
+            job = self._row_to_job(row)
+            return {
+                "job": job,
+                "claims": self._claims_for_job(conn, job["id"]),
+                "events": self._events_for_job(conn, job["id"]),
+            }
+
     def recent_jobs(self, limit: int = 20) -> list[dict]:
-        with self._connect() as conn:
+        with self._read() as conn:
             rows = conn.execute(
                 "SELECT * FROM jobs ORDER BY updated_at DESC, id DESC LIMIT ?",
                 (max(1, min(200, int(limit))),),
@@ -209,7 +279,7 @@ class Store:
         return [self._row_to_job(r) for r in rows]
 
     def get_draft(self) -> dict | None:
-        with self._connect() as conn:
+        with self._read() as conn:
             row = conn.execute(
                 "SELECT form_json FROM drafts WHERE key = 'current'"
             ).fetchone()
@@ -223,7 +293,7 @@ class Store:
     def save_draft(self, form: dict) -> None:
         if not isinstance(form, dict):
             raise StoreError("草稿必须是 JSON 对象")
-        with self._lock, self._connect() as conn:
+        with self._write() as conn:
             conn.execute(
                 """
                 INSERT INTO drafts (key, form_json, updated_at) VALUES ('current', ?, ?)
@@ -233,8 +303,14 @@ class Store:
                 (json.dumps(form, ensure_ascii=False, sort_keys=True), now_iso()),
             )
 
-    def job_summary(self, row: dict, include_assets: bool = False) -> dict:
-        claims = self.claims_for_job(row["id"])
+    def job_summary(
+        self,
+        row: dict,
+        include_assets: bool = False,
+        claims: dict[str, dict] | None = None,
+    ) -> dict:
+        if claims is None:
+            claims = self.claims_for_job(row["id"])
         summary = {
             "order_no": row["order_no"],
             "title": row["title"],
@@ -293,7 +369,7 @@ class Store:
         order_no: str | None = None,
     ) -> dict:
         stamp = now_iso()
-        with self._lock, self._connect() as conn:
+        with self._write() as conn:
             if order_no is None:
                 order_no = self._new_order_no(conn)
             else:
@@ -352,8 +428,9 @@ class Store:
             raise StoreError("请填写领取人姓名")
         if len(claimed_by) > 60:
             raise StoreError("领取人姓名过长")
+        name_key = _name_key(claimed_by)
         stamp = now_iso()
-        with self._lock, self._connect() as conn:
+        with self._write() as conn:
             job = conn.execute(
                 "SELECT * FROM jobs WHERE order_no = ?", (order_no,)
             ).fetchone()
@@ -361,59 +438,86 @@ class Store:
                 raise OrderNotFound(order_no)
             if expected_revision is not None and job["revision"] != expected_revision:
                 raise RevisionConflict(self._row_to_job(job))
-            token = token or secrets.token_urlsafe(18)
+            new_token = token or secrets.token_urlsafe(18)
             if not (
-                len(token) >= 16
-                and all(ch.isalnum() or ch in "-_" for ch in token)
+                len(new_token) >= 16
+                and all(ch.isalnum() or ch in "-_" for ch in new_token)
             ):
                 raise InvalidClaimToken("领取凭证无效")
             existing = conn.execute(
                 "SELECT * FROM claims WHERE job_id = ? AND side = ?",
                 (job["id"], side),
             ).fetchone()
-            if existing:
-                if token and secrets.compare_digest(existing["token"], token):
-                    return {
-                        "token": existing["token"],
-                        "claimed_by": existing["claimed_by"],
-                        "claimed_at": existing["claimed_at"],
-                        "reused": True,
-                    }
-                # Recovery path: the same named projectionist may reopen the
-                # link after a restart / browser close and get the same token.
-                if existing["claimed_by"].strip().casefold() == claimed_by.casefold():
-                    return {
-                        "token": existing["token"],
-                        "claimed_by": existing["claimed_by"],
-                        "claimed_at": existing["claimed_at"],
-                        "reused": True,
-                    }
-                raise AlreadyClaimed(side, existing["claimed_by"], existing["claimed_at"])
+            size = {"w": job[f"{side}_w"], "h": job[f"{side}_h"]}
+            if existing is not None:
+                return self._claim_result_from_existing(
+                    existing, side, new_token, name_key, size
+                )
             try:
                 conn.execute(
                     """
                     INSERT INTO claims (job_id, side, token, claimed_by, claimed_at)
                     VALUES (?,?,?,?,?)
                     """,
-                    (job["id"], side, token, claimed_by, stamp),
+                    (job["id"], side, new_token, claimed_by, stamp),
                 )
             except sqlite3.IntegrityError:
-                raise AlreadyClaimed(side, "其他放映员", stamp) from None
+                # The write lock should make this unreachable, but if a row
+                # does conflict, report the real claimant instead of a
+                # placeholder -- and still let the same person back in.
+                existing = conn.execute(
+                    "SELECT * FROM claims WHERE job_id = ? AND side = ?",
+                    (job["id"], side),
+                ).fetchone()
+                if existing is None:
+                    raise StoreError("领取登记冲突，请重试") from None
+                return self._claim_result_from_existing(
+                    existing, side, new_token, name_key, size
+                )
             conn.execute(
                 "INSERT INTO events (job_id, kind, detail, at) VALUES (?,?,?,?)",
                 (job["id"], f"claim_{side}", claimed_by, stamp),
             )
-        return {
-            "token": token,
-            "claimed_by": claimed_by,
-            "claimed_at": stamp,
-            "reused": False,
-        }
+            return {
+                "token": new_token,
+                "claimed_by": claimed_by,
+                "claimed_at": stamp,
+                "reused": False,
+                "side": side,
+                "size": size,
+            }
+
+    @staticmethod
+    def _claim_result_from_existing(
+        existing: sqlite3.Row,
+        side: str,
+        offered_token: str,
+        name_key: str,
+        size: dict,
+    ) -> dict:
+        # 1) an explicit token that matches the stored one is always honoured
+        #    (this is what old download links / retries carry);
+        # 2) the same person retrying by name gets the very same link back,
+        #    with no second claim row and no second claim event.
+        if secrets.compare_digest(existing["token"], offered_token) or (
+            _name_key(existing["claimed_by"]) == name_key
+        ):
+            return {
+                "token": existing["token"],
+                "claimed_by": existing["claimed_by"],
+                "claimed_at": existing["claimed_at"],
+                "reused": True,
+                "side": side,
+                "size": size,
+            }
+        raise AlreadyClaimed(
+            side, existing["claimed_by"], existing["claimed_at"]
+        )
 
     def find_claim(self, order_no: str, side: str, token: str) -> dict:
         if side not in SIDES:
             raise ValueError(f"unknown side {side!r}")
-        with self._connect() as conn:
+        with self._read() as conn:
             job = conn.execute(
                 "SELECT * FROM jobs WHERE order_no = ?", (order_no,)
             ).fetchone()
@@ -430,28 +534,38 @@ class Store:
             "claim": {
                 "claimed_by": claim["claimed_by"],
                 "claimed_at": claim["claimed_at"],
+                "downloads": claim["downloads"],
+            },
+            "size": {
+                "w": job[f"{side}_w"],
+                "h": job[f"{side}_h"],
             },
         }
 
-    def record_download(self, job_id: int, side: str, token: str) -> None:
+    def record_download(self, job_id: int, side: str, token: str) -> bool:
+        """Count one download for the matching claim.
+
+        Returns False when the token no longer matches; in that case no
+        counter change and no event is written, so the detail page's counts
+        and timeline always stay in step.
+        """
         stamp = now_iso()
-        with self._lock, self._connect() as conn:
-            conn.execute(
+        with self._write() as conn:
+            cur = conn.execute(
                 """
                 UPDATE claims SET downloads = downloads + 1, last_down_at = ?
                 WHERE job_id = ? AND side = ? AND token = ?
                 """,
                 (stamp, job_id, side, token),
             )
+            if cur.rowcount == 0:
+                return False
             conn.execute(
                 "INSERT INTO events (job_id, kind, detail, at) VALUES (?,?,?,?)",
                 (job_id, f"download_{side}", "下载原图", stamp),
             )
+            return True
 
     def events(self, job_id: int) -> list[dict]:
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT kind, detail, at FROM events WHERE job_id = ? ORDER BY id",
-                (job_id,),
-            ).fetchall()
-        return [dict(r) for r in rows]
+        with self._read() as conn:
+            return self._events_for_job(conn, job_id)

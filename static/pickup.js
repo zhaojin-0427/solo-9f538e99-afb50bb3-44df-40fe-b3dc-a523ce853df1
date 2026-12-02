@@ -31,6 +31,19 @@
     setStatus(data.reused ? "已恢复此前的领取" : "领取成功", "ok");
   }
 
+  function showTaken(data) {
+    // Someone else holds this projector: name the actual claimant and point
+    // at the other projector / detail page instead of a bare error.
+    const sideLabel = data.side_label || "该机位";
+    const who = data.claimed_by || "其他放映员";
+    const at = data.claimed_at ? `（${data.claimed_at}）` : "";
+    setStatus(`${sideLabel}已由 ${who} 领取${at}，请领取另一机位`, "error");
+    result.hidden = true;
+    hint.hidden = false;
+    hint.textContent = `${sideLabel}已被 ${who} 领取。同单号另一机位仍可领取；` +
+      `也可打开单号详情核对领取状态。`;
+  }
+
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     const orderNo = orderInput.value.trim().toUpperCase();
@@ -51,6 +64,10 @@
       });
       const data = await response.json();
       if (!response.ok || data.ok === false) {
+        if (response.status === 409 && data.claimed_by) {
+          showTaken(data);
+          return;
+        }
         throw new Error(data.error || `领取失败 (${response.status})`);
       }
       showClaim(data);
